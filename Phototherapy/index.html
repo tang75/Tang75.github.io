@@ -9,7 +9,7 @@
 <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#111417" media="(prefers-color-scheme: dark)">
 <title>Phototherapy Log</title>
-<meta name="build" content="2026-10-09-fc46734">
+<meta name="build" content="2026-10-30-f28158e">
 <style>
   :root {
     --bg: #ffffff; --fg: #1a1d21; --muted: #5f6771; --line: #e3e6ea; --card: #f6f7f9;
@@ -68,6 +68,8 @@
   label.chk { display: inline-flex; gap: 6px; align-items: center; margin: 4px 10px 4px 0; }
   textarea { min-height: 70px; }
   details summary { cursor: pointer; color: var(--muted); }
+  .card.answered { padding: 10px 14px; }
+  .card.answered a.changelink { color: var(--accent); margin-left: 6px; font-size: 15px; }
   #updatebar { margin: 10px 0 0; padding: 12px 14px; border-radius: 12px; font-size: 15px;
                background: color-mix(in srgb, var(--accent) 14%, var(--bg)); border: 1px solid var(--accent); }
   #updatebar button { margin-top: 8px; width: 100%; background: var(--accent); color: var(--accent-fg);
@@ -433,7 +435,7 @@
   function load() {
     let raw = null;
     try { raw = localStorage.getItem(KEY); } catch (e) { /* blocked */ }
-    const fresh = { settings: Object.assign({}, R.DEFAULT_SETTINGS), entries: [], lastBackup: null, ui: {} };
+    const fresh = { settings: Object.assign({}, R.DEFAULT_SETTINGS), entries: [], lastBackup: null, ui: {}, pendingAnswer: null };
     if (!raw) return fresh;
     try {
       const s = normalize(JSON.parse(raw));
@@ -446,7 +448,9 @@
   function normalize(s) {
     if (!s || typeof s !== 'object' || !Array.isArray(s.entries)) return null;
     let dropped = 0;
-    const out = { settings: Object.assign({}, R.DEFAULT_SETTINGS, s.settings || {}), entries: [], lastBackup: s.lastBackup || null, ui: s.ui || {} };
+    const out = { settings: Object.assign({}, R.DEFAULT_SETTINGS, s.settings || {}), entries: [], lastBackup: s.lastBackup || null, ui: s.ui || {},
+                  pendingAnswer: (s.pendingAnswer && typeof s.pendingAnswer.id === 'string'
+                                  && typeof s.pendingAnswer.date === 'string') ? s.pendingAnswer : null };
     if (!Array.isArray(out.settings.scheduleDays) || !out.settings.scheduleDays.every(d => Number.isInteger(d) && d >= 0 && d <= 6)) out.settings.scheduleDays = R.DEFAULT_SETTINGS.scheduleDays.slice();
     for (const e of s.entries) {
       if (!e || typeof e !== 'object') { dropped++; continue; }
@@ -482,13 +486,39 @@
   }
   const app = document.getElementById('app');
   let view = 'today';
-  let answer = null;       // pending reaction answer on the Today view
   let doseText = null;     // user-edited dose text
+  let expandQuestion = false;  // "change" was tapped on an already-answered question
+
+  // The skin-response answer is kept in saved state so it survives closing the
+  // app (Paul, 30 Oct 2026: re-answering on every reopen was the real friction).
+  // It is scoped deliberately tightly: valid only for the calendar day it was
+  // given on, and discarded if the log changes underneath it, because a stale
+  // answer would silently set a dose.
+  function answerStamp() {
+    const e = R.lastEntry(state.entries);
+    return e ? String(e.date) + '/' + String(e.ts || 0) : 'none';
+  }
+  function currentAnswer(todayISO) {
+    const p = state.pendingAnswer;
+    if (!p || typeof p.id !== 'string') return null;
+    if (p.date !== todayISO) return null;
+    if (p.stamp !== answerStamp()) return null;
+    return p.id;
+  }
+  function setAnswer(id, todayISO) {
+    state.pendingAnswer = { id, date: todayISO, stamp: answerStamp() };
+    doseText = null; expandQuestion = false; save();
+  }
+  function clearAnswer() {
+    state.pendingAnswer = null; doseText = null; expandQuestion = false;
+    save();  // the cleared value must reach storage, not just memory
+  }
 
   // ---- Today ---------------------------------------------------------------
   function renderToday() {
     const tISO = today();
     const s = state.settings;
+    const answer = currentAnswer(tISO);
     const plan = R.planToday(state, tISO, answer);
     const isSched = s.scheduleDays.includes(R.dow(tISO));
     const nextSched = R.nextScheduledOnOrAfter(tISO, s.scheduleDays);
@@ -511,30 +541,42 @@
     if (plan.kind === 'done') {
       frag.appendChild(el('<div class="banner ok">Treated today: step ' + plan.step + ', <b>' + R.fmt(plan.seconds) + '</b>. Next scheduled: ' + nice(R.nextScheduledOnOrAfter(R.addDays(tISO, 1), s.scheduleDays)) + '.</div>'));
       const undo = el('<button class="danger">Undo today\'s entry</button>');
-      undo.onclick = () => { if (confirm('Remove today\'s treatment entry?')) { state.entries = state.entries.filter(e => e !== plan.entry); answer = null; save(); render(); } };
+      undo.onclick = () => { if (confirm('Remove today\'s treatment entry?')) { state.entries = state.entries.filter(e => e !== plan.entry); clearAnswer(); save(); render(); } };
       frag.appendChild(undo);
     } else if (plan.kind === 'done_skip') {
       frag.appendChild(el('<div class="banner warn">Skipped today. The next treatment starts at step ' + plan.step + ', <b>' + R.fmt(plan.seconds) + '</b>. Next scheduled: ' + nice(R.nextScheduledOnOrAfter(R.addDays(tISO, 1), s.scheduleDays)) + '.</div>'));
       const undo = el('<button class="danger">Undo today\'s skip</button>');
-      undo.onclick = () => { if (confirm('Remove today\'s skip entry?')) { state.entries = state.entries.filter(e => e !== plan.entry); answer = null; save(); render(); } };
+      undo.onclick = () => { if (confirm('Remove today\'s skip entry?')) { state.entries = state.entries.filter(e => e !== plan.entry); clearAnswer(); save(); render(); } };
       frag.appendChild(undo);
     } else if (plan.kind === 'blocked') {
       frag.appendChild(el('<div class="banner bad">' + esc(plan.reasons[0]) + '</div>'));
     } else {
-      // Question (if there is history)
+      // Question (if there is history). Once answered it collapses to a single
+      // line so the dose and the Record button are at the top of the screen on
+      // reopening — Paul's ask, 30 Oct 2026. Collapsing rather than scrolling
+      // keeps the page at the top, where pull-to-refresh works.
       if (plan.question) {
         const q = plan.question;
-        const card = el('<div class="card"></div>');
-        card.appendChild(el('<h2 style="margin-top:0">Before you treat</h2>'));
-        card.appendChild(el('<div>' + (q.kind === 'reaction'
-          ? 'How did your skin respond to the last treatment (' + nice(lastT.date) + ')?'
-          : 'You skipped on ' + nice(R.lastEntry(state.entries).date) + '. How is the skin now?') + '</div>'));
-        for (const o of q.options) {
-          const opt = el('<label class="opt' + (answer === o.id ? ' sel' : '') + '"><input type="radio" name="rx" value="' + o.id + '"' + (answer === o.id ? ' checked' : '') + '><div><div class="lbl">' + esc(o.label) + '</div>' + (o.doc ? '<div class="doc">' + esc(o.doc) + '</div>' : '') + '</div></label>');
-          opt.querySelector('input').onchange = () => { answer = o.id; doseText = null; render(); };
-          card.appendChild(opt);
+        const chosen = answer ? q.options.find(o => o.id === answer) : null;
+        if (chosen && !expandQuestion) {
+          const line = el('<div class="card answered"><div class="small">' +
+            (q.kind === 'reaction' ? 'Skin response to ' + nice(lastT.date) : 'Skin now, after the skip') +
+            '</div><div><b>' + esc(chosen.label) + '</b> <a href="#" class="changelink">change</a></div></div>');
+          line.querySelector('.changelink').onclick = (e) => { e.preventDefault(); expandQuestion = true; render(); };
+          frag.appendChild(line);
+        } else {
+          const card = el('<div class="card"></div>');
+          card.appendChild(el('<h2 style="margin-top:0">Before you treat</h2>'));
+          card.appendChild(el('<div>' + (q.kind === 'reaction'
+            ? 'How did your skin respond to the last treatment (' + nice(lastT.date) + ')?'
+            : 'You skipped on ' + nice(R.lastEntry(state.entries).date) + '. How is the skin now?') + '</div>'));
+          for (const o of q.options) {
+            const opt = el('<label class="opt' + (answer === o.id ? ' sel' : '') + '"><input type="radio" name="rx" value="' + o.id + '"' + (answer === o.id ? ' checked' : '') + '><div><div class="lbl">' + esc(o.label) + '</div>' + (o.doc ? '<div class="doc">' + esc(o.doc) + '</div>' : '') + '</div></label>');
+            opt.querySelector('input').onchange = () => { setAnswer(o.id, tISO); render(); };
+            card.appendChild(opt);
+          }
+          frag.appendChild(card);
         }
-        frag.appendChild(card);
       }
 
       // Dose
@@ -571,13 +613,13 @@
           const secs = R.parseMmSs(inp.value);
           if (secs !== plan.seconds && !confirm('You changed the dose from ' + R.fmt(plan.seconds) + ' to ' + R.fmt(secs) + '. Record ' + R.fmt(secs) + '?')) return;
           state.entries.push(R.makeEntry(plan, tISO, { answer, seconds: secs, note: noteRow.value }));
-          save(); answer = null; doseText = null; render();
+          save(); clearAnswer(); render();
         };
         card.appendChild(btn);
         if (!isSched && canRecord) card.appendChild(el('<div class="small" style="margin-top:8px">Today is not a scheduled day; recording is allowed but keep two days of rest between treatments.</div>'));
       } else {
         const btn = el('<button class="primary" style="margin-top:10px">Record skip</button>');
-        btn.onclick = () => { state.entries.push(R.makeEntry(plan, tISO, { answer })); save(); answer = null; render(); };
+        btn.onclick = () => { state.entries.push(R.makeEntry(plan, tISO, { answer })); save(); clearAnswer(); render(); };
         card.appendChild(btn);
       }
       frag.appendChild(card);
@@ -590,12 +632,12 @@
       const med = el('<button class="grow">New medication started</button>');
       med.onclick = () => {
         const a = R.medicationAdjust(state.entries, tISO);
-        if (confirm('Instructions: a new oral or injectable medication means decrease the dose by 50% and hold for a couple of weeks, and tell the clinic.\n\nSet the next dose to step ' + a.step + ' (' + R.fmt(R.secondsForStep(a.step)) + ') and hold ' + s.medicationHoldDays + ' days?')) { state.entries.push(a); answer = null; save(); render(); }
+        if (confirm('Instructions: a new oral or injectable medication means decrease the dose by 50% and hold for a couple of weeks, and tell the clinic.\n\nSet the next dose to step ' + a.step + ' (' + R.fmt(R.secondsForStep(a.step)) + ') and hold ' + s.medicationHoldDays + ' days?')) { state.entries.push(a); clearAnswer(); save(); render(); }
       };
       const tan = el('<button class="grow">Tanning too dark</button>');
       tan.onclick = () => {
         const a = R.tanAdjust(state.entries, tISO);
-        if (confirm('Instructions: if tanning is unacceptable, reduce to the previous chart level and hold; if still unacceptable after 2 weeks, reduce again.\n\nStep back to step ' + a.step + ' (' + R.fmt(R.secondsForStep(a.step)) + ')?')) { state.entries.push(a); answer = null; save(); render(); }
+        if (confirm('Instructions: if tanning is unacceptable, reduce to the previous chart level and hold; if still unacceptable after 2 weeks, reduce again.\n\nStep back to step ' + a.step + ' (' + R.fmt(R.secondsForStep(a.step)) + ')?')) { state.entries.push(a); clearAnswer(); save(); render(); }
       };
       row.appendChild(med); row.appendChild(tan);
       card.appendChild(row);
@@ -632,7 +674,7 @@
       else what = e.reason === 'medication' ? 'New medication: −50% and hold' : e.reason === 'tan' ? 'Tanning: step back' : 'Adjusted';
       const tr = el('<tr><td class="num">' + nice(e.date) + '</td><td class="num">' + e.step + '</td><td class="num">' + (e.kind === 'treatment' ? '<b>' + R.fmt(e.seconds) + '</b>' : '<span class="small">' + R.fmt(R.secondsForStep(e.step)) + ' next</span>') + '</td><td>' + what + '</td><td></td></tr>');
       const del = el('<button class="danger" style="padding:6px 10px;font-size:13px">Delete</button>');
-      del.onclick = () => { if (confirm('Delete the entry for ' + nice(e.date) + '? This changes the next suggested dose.')) { state.entries = state.entries.filter(x => x !== e); answer = null; save(); render(); } };
+      del.onclick = () => { if (confirm('Delete the entry for ' + nice(e.date) + '? This changes the next suggested dose.')) { state.entries = state.entries.filter(x => x !== e); clearAnswer(); save(); render(); } };
       tr.lastElementChild.appendChild(del);
       tb.appendChild(tr);
     }
@@ -686,7 +728,7 @@
       if (!confirm('Record a treatment of ' + R.fmt(secs) + ' on ' + nice(d) + '?\n\nThis changes what the app suggests from here on.')) return;
       state.entries.push(R.makePastTreatment(d, secs, noteInp.value));
       R.sortEntries(state.entries);
-      answer = null; doseText = null;
+      clearAnswer();
       save(); render();
     };
     fillSuggestedDose();
@@ -773,7 +815,7 @@
     const reset = el('<button class="danger">Erase all entries on this phone</button>');
     reset.onclick = () => {
       if (!state.entries.length) return alert('Nothing to erase.');
-      if (confirm('Erase all ' + state.entries.length + ' entries? Export a backup first if you have not.') && confirm('Really erase? This cannot be undone.')) { state.entries = []; answer = null; save(); render(); }
+      if (confirm('Erase all ' + state.entries.length + ' entries? Export a backup first if you have not.') && confirm('Really erase? This cannot be undone.')) { state.entries = []; clearAnswer(); save(); render(); }
     };
     dz.appendChild(reset);
     frag.appendChild(dz);
@@ -782,7 +824,7 @@
     th.querySelectorAll('button').forEach(b => b.onclick = () => { const t = b.dataset.t; if (t) document.documentElement.dataset.theme = t; else delete document.documentElement.dataset.theme; try { localStorage.setItem(KEY + '-theme', t); } catch (e) {} });
     frag.appendChild(th);
     const m = backupMethod();
-    frag.appendChild(el('<p class="small">Phototherapy Log · build <b>2026-10-09-fc46734</b><br>Backup method on this device: <b>' + (m.kind === 'share' ? 'share sheet' : 'file download') + '</b> — ' + esc(m.why) + '</p>'));
+    frag.appendChild(el('<p class="small">Phototherapy Log · build <b>2026-10-30-f28158e</b><br>Backup method on this device: <b>' + (m.kind === 'share' ? 'share sheet' : 'file download') + '</b> — ' + esc(m.why) + '</p>'));
     frag.appendChild(el('<p class="small">Rules from Dr. Pandya\'s instruction sheet (scanned 20 Sep 2026). This app suggests; you decide. Call the clinic for any burn or concern.</p>'));
     app.replaceChildren(frag);
   }
@@ -855,7 +897,7 @@
     if (!s) return alert('That file is not a phototherapy backup (no entries list found). Nothing was changed.');
     if (!confirm('Import ' + s.entries.length + ' entries' + (s.dropped ? ' (' + s.dropped + ' unreadable entries will be ignored)' : '') + '? This replaces the ' + state.entries.length + ' entries currently on this phone.')) return;
     const dropped = s.dropped; delete s.dropped;
-    state = s; save(); answer = null; render(); alert('Imported ' + s.entries.length + ' entries.' + (dropped ? ' ' + dropped + ' unreadable entries were ignored.' : ''));
+    state = s; save(); clearAnswer(); render(); alert('Imported ' + s.entries.length + ' entries.' + (dropped ? ' ' + dropped + ' unreadable entries were ignored.' : ''));
   }
 
   // ---- self-update -----------------------------------------------------------
@@ -923,8 +965,10 @@
   try { const t = localStorage.getItem(KEY + '-theme'); if (t) document.documentElement.dataset.theme = t; } catch (e) {}
   // Re-render when the app is brought back to the foreground (date may have changed).
   document.addEventListener('visibilitychange', () => { if (!document.hidden) { render(); checkForUpdate(); } });
-  window.__pt = { get state() { return state; }, set state(v) { state = v; answer = null; doseText = null; save(); render(); }, render, R,
+  window.__pt = { get state() { return state; }, set state(v) { state = v; clearAnswer(); save(); render(); }, render, R,
                   BUILD, checkForUpdate, get pendingUpdate() { return pendingUpdate; }, applyUpdate,
+                  // test hook: re-run the loader exactly as a cold app start does
+                  _reloadFromStorage() { state = load(); doseText = null; expandQuestion = false; render(); },
                   _resetCheck() { lastCheck = 0; pendingUpdate = null; showUpdateBar(); } };
   render();
   checkForUpdate();
